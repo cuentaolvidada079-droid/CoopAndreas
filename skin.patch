@@ -1,0 +1,199 @@
+diff --git a/client/src/CSkinSync.cpp b/client/src/CSkinSync.cpp
+new file mode 100644
+index 0000000..a98eeb1
+--- /dev/null
++++ b/client/src/CSkinSync.cpp
+@@ -0,0 +1,99 @@
++#include "stdafx.h"
++#include "CSkinSync.h"
++#include "UI/CChat.h"
++
++namespace
++{
++    constexpr int SLOTS = Config::MAX_SERVER_PLAYERS;
++    constexpr int LAST_MODEL = 299;  // special character models are 290..299
++
++    std::string wanted[SLOTS];  // skin chosen by each player, empty = CJ
++    std::string loaded[SLOTS];  // skin currently requested in each model slot
++    uint32_t lastSend = 0;
++
++    void SetModel(CPlayerPed* ped, int playerIndex, int model)
++    {
++        plugin::Command<0x09C7>(playerIndex, model);  // SET_PLAYER_MODEL
++        if (model == 0)
++            CClothes::RebuildPlayer(ped, false);
++    }
++
++    void Apply(int id, CPlayerPed* ped, int playerIndex)
++    {
++        if (id < 0 || id >= SLOTS || !ped || ped->m_nPedFlags.bInVehicle)
++            return;
++
++        const int model = LAST_MODEL - id;
++
++        // go back to CJ before the slot is unloaded or changed
++        if (ped->m_nModelIndex == model && loaded[id] != wanted[id])
++        {
++            SetModel(ped, playerIndex, 0);
++            return;
++        }
++
++        if (wanted[id].empty())
++            return;
++
++        if (loaded[id] != wanted[id] || CStreaming::ms_aInfoForModel[model].m_nLoadState != LOADSTATE_LOADED)
++        {
++            CStreaming::RequestSpecialModel(model, wanted[id].c_str(), 0x2 | 0x8);
++            CStreaming::LoadAllRequestedModels(false);
++            loaded[id] = wanted[id];
++        }
++
++        if (ped->m_nModelIndex != model && CStreaming::ms_aInfoForModel[model].m_nLoadState == LOADSTATE_LOADED)
++            SetModel(ped, playerIndex, model);
++    }
++}
++
++void CSkinSync::HandleChat(int playerId, const wchar_t* message)
++{
++    if (playerId < 0 || playerId >= SLOTS || wcsncmp(message, L"/skin ", 6) != 0)
++        return;
++
++    std::string name;
++    for (const wchar_t* c = message + 6; *c; ++c)
++    {
++        if (*c >= 128 || !(isalnum(static_cast<char>(*c)) || *c == L'_') || name.size() >= 7)
++            return;
++        name += static_cast<char>(tolower(static_cast<char>(*c)));
++    }
++
++    if (name.empty())
++        return;
++
++    if (name == "cj")
++        name.clear();
++    else if (!CStreaming::ms_pExtraObjectsDir->FindItem((name + ".dff").c_str()) &&
++             !CStreaming::ms_pExtraObjectsDir->FindItem(name.c_str()))
++    {
++        CChat::AddMessage("[Skin] Not found in your game: " + name);
++        return;
++    }
++
++    wanted[playerId] = name;
++}
++
++void CSkinSync::Process()
++{
++    const int myId = CNetworkPlayerManager::m_nMyId;
++
++    Apply(myId, FindPlayerPed(0), 0);
++
++    for (auto player : CNetworkPlayerManager::m_pPlayers)
++    {
++        if (player && player->m_pPed)
++            Apply(player->m_iPlayerId, player->m_pPed, player->GetInternalId());
++    }
++
++    // repeat my choice so that players who join later also see it
++    if (myId >= 0 && myId < SLOTS && !wanted[myId].empty() && GetTickCount() - lastSend > 15000)
++    {
++        lastSend = GetTickCount();
++        const std::wstring text = L"/skin " + std::wstring(wanted[myId].begin(), wanted[myId].end());
++        Packets::System::ChatMessage packet{};
++        wcscpy_s(packet.message, text.c_str());
++        GetPacketFactory().Send(packet);
++    }
++}
+diff --git a/client/src/CSkinSync.h b/client/src/CSkinSync.h
+new file mode 100644
+index 0000000..9b4a5a2
+--- /dev/null
++++ b/client/src/CSkinSync.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include <string>
++
++// /skin <name> : special-character skins shared through chat messages
++class CSkinSync
++{
++public:
++    static void HandleChat(int playerId, const wchar_t* message);
++    static void Process();
++};
+diff --git a/client/src/Main.cpp b/client/src/Main.cpp
+index e27755d..9276b26 100644
+--- a/client/src/Main.cpp
++++ b/client/src/Main.cpp
+@@ -32,6 +32,7 @@
+ #include <CWeatherSync.h>
+ #include <network/packets/scripts.h>
+ #include <CNetworkEntityBlip.h>
++#include "CSkinSync.h"
+ 
+ unsigned int lastOnFootSyncTickRate = 0;
+ unsigned int lastDriverSyncTickRate = 0;
+@@ -91,6 +92,8 @@ public:
+ 
+             if (/*CNetwork::m_bConnected*/ CNetwork::m_bAuthenticated)
+             {
++                CSkinSync::Process();
++
+                 // TODO: refactor
+                 if (COpCodeSync::ms_bLoadingCutscene && !CLocalPlayer::m_bIsHost && CCutsceneMgr::ms_cutsceneName[0] &&
+                     CCutsceneMgr::ms_cutsceneLoadStatus == 2)
+diff --git a/client/src/PacketHandlers/players.cpp b/client/src/PacketHandlers/players.cpp
+index 714be95..1b4e0f6 100644
+--- a/client/src/PacketHandlers/players.cpp
++++ b/client/src/PacketHandlers/players.cpp
+@@ -255,7 +255,7 @@ PACKET_HANDLER(ePacketType::REBUILD_PLAYER, Packets::Players::RebuildPlayer* pRe
+         if (auto pPlayerPed = pNetworkPlayer->m_pPed)
+         {
+             *pPlayerPed->m_pPlayerData->m_pPedClothesDesc = pRebuildPlayer->clothesDesc;
+-            if (pPlayerPed->m_pRwClump)
++            if (pPlayerPed->m_pRwClump && pPlayerPed->m_nModelIndex == 0)
+             {
+                 CClothes::RebuildPlayer(pPlayerPed, false);
+             }
+diff --git a/client/src/PacketHandlers/system.cpp b/client/src/PacketHandlers/system.cpp
+index 0ead430..c7b01bd 100644
+--- a/client/src/PacketHandlers/system.cpp
++++ b/client/src/PacketHandlers/system.cpp
+@@ -5,6 +5,7 @@
+ #include "stdafx.h"
+ #include <CWeatherSync.h>
+ #include <game_sa/CTagManager.h>
++#include "CSkinSync.h"
+ 
+ PACKET_HANDLER(ePacketType::PLAYER_CONNECTED, Packets::System::PlayerConnected* pPlayerConnected)
+ {
+@@ -122,6 +123,10 @@ PACKET_HANDLER(ePacketType::PLAYER_CHAT_MESSAGE, Packets::System::ChatMessage* p
+ 
+     if (player)
+     {
+-        CChat::SendPlayerMessage(player->GetName().c_str(), player->m_iPlayerId, pChatMessage->message);
++        CSkinSync::HandleChat(player->m_iPlayerId, pChatMessage->message);
++
++        // skin commands are not shown, they are repeated every few seconds
++        if (wcsncmp(pChatMessage->message, L"/skin ", 6) != 0)
++            CChat::SendPlayerMessage(player->GetName().c_str(), player->m_iPlayerId, pChatMessage->message);
+     }
+ }
+diff --git a/client/src/UI/CChat.cpp b/client/src/UI/CChat.cpp
+index 3c31c43..d96d515 100644
+--- a/client/src/UI/CChat.cpp
++++ b/client/src/UI/CChat.cpp
+@@ -1,6 +1,7 @@
+ #include "config.h"
+ #include "stdafx.h"
+ #include "CUnicode.h"
++#include "CSkinSync.h"
+ 
+ std::vector<CChatMessage> CChat::m_aMessages{};
+ std::vector<std::wstring> CChat::m_aPrevMessages{};
+@@ -544,6 +545,7 @@ void CChat::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+ 
+             Packets::System::ChatMessage packet{};
+             wcscpy_s(packet.message, m_sInputText.c_str());
++            CSkinSync::HandleChat(CNetworkPlayerManager::m_nMyId, packet.message);
+             SendPlayerMessage(CLocalPlayer::m_Name, CNetworkPlayerManager::m_nMyId, packet.message);
+             AddPreviousMessage(m_sInputText);
+             GetPacketFactory().Send(packet);
