@@ -32,3 +32,9 @@ jobs:
         
       - name: Build launcher
         run: xmake build launcher
+
+      - name: Guardar archivos compilados
+        uses: actions/upload-artifact@v4
+        with:
+          name: coopandreas
+          path: build/
